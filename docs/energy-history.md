@@ -7,8 +7,10 @@ reading contains the interval end in UTC and calibrated kWh. A zero reading is
 retained. A missing slot does not produce a reading.
 
 The method reads up to eight log addresses by default. Follow `next_cursor`
-with the same bounds to continue. A timeout is an error and does not advance
-the cursor. The reader stops at an older page or after one pass through the
+with the same bounds to continue. If an address yields no response or a stick
+communication error, the reader tries that address once more after a short
+pause. If it still fails, the page raises an error and the input cursor can
+be reused. The reader stops at an older page or after one pass through the
 device's ring. It assumes timestamp order across that range and supports
 hourly consumption logging. Mixed or ambiguous logs can raise a feature
 error. The method does not change logging settings or update the live
@@ -75,3 +77,14 @@ For timestamp validation, run a known load during a single full hour and
 check whether the recorded energy appears in that hour. Repeat around a
 clock change before relying on backfill across clock corrections. Avoid
 sharing serial paths, MAC addresses, or raw debug logs publicly.
+
+## Physical validation
+
+A 72-hour read succeeded on one Circle. On a second Circle, a physical read
+returned 61 consecutive hourly records, including readings older than 24
+hours. Four overnight hours contained about 0.934 kWh in total. The USB stick
+then reported a communication timeout while reading the next log address,
+which stopped the scan. An automated regression test reproduces this error
+and verifies that the reader retries the same address once and retains earlier
+hours in the page if it recovers. Physical retry behavior and independent
+timestamp alignment remain to be verified.

@@ -53,6 +53,7 @@ from ..messages.requests import (
     NodeInfoRequest,
 )
 from ..messages.responses import (
+    CircleEnergyLogsResponse,
     CircleRelayInitStateResponse,
     NodeAckResponseType,
     NodeInfoResponse,
@@ -530,7 +531,8 @@ class PlugwiseCircle(PlugwiseBaseNode):
         Bounds are for interval starts. Returned timestamps are interval ends.
         Continue using the same bounds and the returned cursor. This reader
         supports hourly consumption logging and assumes the device clock did
-        not jump backwards across the requested range.
+        not jump backwards across the requested range. A failed read is
+        retried once before reporting an error.
         """
         if start.utcoffset() is None or end.utcoffset() is None or start >= end:
             raise ValueError("Provide increasing, timezone-aware history bounds")
@@ -564,8 +566,7 @@ class PlugwiseCircle(PlugwiseBaseNode):
 
         readings: dict[datetime, HistoricalEnergyReading] = {}
         for _ in range(min(remaining, max_addresses)):
-            request = CircleEnergyLogsRequest(self._send, self._mac_in_bytes, address)
-            response = await request.send()
+            response = await self._read_history_address(address)
             if response is None or response.log_address != address:
                 raise NodeError(
                     f"No matching energy history response for address {address}"
@@ -581,6 +582,28 @@ class PlugwiseCircle(PlugwiseBaseNode):
             tuple(readings.values()),
             EnergyHistoryCursor(address, remaining) if remaining else None,
         )
+
+    async def _read_history_address(
+        self, address: int
+    ) -> CircleEnergyLogsResponse | None:
+        """Retry an unanswered history request using a fresh transaction."""
+        for retry in (False, True):
+            if retry:
+                await sleep(0.5)
+            try:
+                response = await CircleEnergyLogsRequest(
+                    self._send, self._mac_in_bytes, address
+                ).send()
+            except StickError as exc:
+                # The request queue can wrap cancellation in a StickError.
+                if isinstance(exc.__cause__, CancelledError):
+                    raise exc.__cause__ from None
+                if retry:
+                    raise
+            else:
+                if response is not None:
+                    return response
+        return None
 
     @staticmethod
     def _collect_history_page(

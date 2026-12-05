@@ -14,7 +14,10 @@ import random
 from typing import Any, Final, TypeVar, cast
 
 from ..api import (
+    EnergyHistoryCursor,
+    EnergyHistoryPage,
     EnergyStatistics,
+    HistoricalEnergyReading,
     NodeEvent,
     NodeFeature,
     NodeInfo,
@@ -29,6 +32,7 @@ from ..connection import StickController
 from ..constants import (
     DAY_IN_HOURS,
     DEFAULT_CONS_INTERVAL,
+    LOGADDR_MAX,
     MAX_TIME_DRIFT,
     MINIMAL_POWER_UPDATE,
     NO_PRODUCTION_INTERVAL,
@@ -55,7 +59,7 @@ from ..messages.responses import (
     NodeResponseType,
 )
 from .helpers import EnergyCalibration, raise_not_loaded
-from .helpers.counter import EnergyCounters
+from .helpers.counter import EnergyCounters, pulses_to_kwh
 from .helpers.firmware import CIRCLE_FIRMWARE_SUPPORT
 from .helpers.pulses import PulseLogRecord, calc_log_address
 from .node import PlugwiseBaseNode
@@ -511,6 +515,106 @@ class PlugwiseCircle(PlugwiseBaseNode):
                 self.name,
             )
         return None
+
+    @raise_not_loaded
+    async def read_energy_history(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        cursor: EnergyHistoryCursor | None = None,
+        max_addresses: int = 8,
+    ) -> EnergyHistoryPage:
+        """Read a bounded page of completed consumption hours without changing logs.
+
+        Bounds are for interval starts. Returned timestamps are interval ends.
+        Continue using the same bounds and the returned cursor. This reader
+        supports hourly consumption logging and assumes the device clock did
+        not jump backwards across the requested range.
+        """
+        if start.utcoffset() is None or end.utcoffset() is None or start >= end:
+            raise ValueError("Provide increasing, timezone-aware history bounds")
+        if not 1 <= max_addresses <= LOGADDR_MAX:
+            raise ValueError("Invalid history page size")
+        if NodeFeature.ENERGY not in self.features:
+            raise FeatureError("Historical energy readings are not supported")
+        if self.energy_production_interval is not None or (
+            self.energy_consumption_interval not in (None, 60)
+        ):
+            raise FeatureError(
+                "Historical reads require hourly consumption-only logging"
+            )
+        calibration = self._calibration
+        if calibration is None:
+            raise NodeError("Energy calibration settings are missing")
+
+        if cursor is None:
+            info = await NodeInfoRequest(
+                self._send, self._mac_in_bytes, retries=1
+            ).send()
+            if info is None:
+                raise NodeError("No current energy log address received")
+            address = info.current_logaddress_pointer
+            remaining = LOGADDR_MAX
+        else:
+            address = cursor.address
+            remaining = cursor.addresses_remaining
+        if not 0 <= address < LOGADDR_MAX or not 1 <= remaining <= LOGADDR_MAX:
+            raise ValueError("Invalid energy history cursor")
+
+        readings: dict[datetime, HistoricalEnergyReading] = {}
+        for _ in range(min(remaining, max_addresses)):
+            request = CircleEnergyLogsRequest(self._send, self._mac_in_bytes, address)
+            response = await request.send()
+            if response is None or response.log_address != address:
+                raise NodeError(
+                    f"No matching energy history response for address {address}"
+                )
+            if self._collect_history_page(
+                response.log_data, calibration, start, end, readings
+            ):
+                return EnergyHistoryPage(tuple(readings.values()), None)
+            remaining -= 1
+            address, _ = calc_log_address(address, 1, -4)
+
+        return EnergyHistoryPage(
+            tuple(readings.values()),
+            EnergyHistoryCursor(address, remaining) if remaining else None,
+        )
+
+    @staticmethod
+    def _collect_history_page(
+        slots: dict[int, tuple[datetime | None, int | None]],
+        calibration: EnergyCalibration,
+        start: datetime,
+        end: datetime,
+        readings: dict[datetime, HistoricalEnergyReading],
+    ) -> bool:
+        """Collect eligible readings and report whether this address is too old."""
+        newest_start = None
+        timestamps: set[datetime] = set()
+        for raw_timestamp, pulses in slots.values():
+            if raw_timestamp is None or pulses is None:
+                continue
+            stamp = raw_timestamp.replace(tzinfo=UTC)
+            if stamp in timestamps or pulses < 0:
+                raise FeatureError("Mixed or ambiguous energy history encountered")
+            timestamps.add(stamp)
+            if stamp.minute or stamp.second or stamp.microsecond:
+                continue
+            interval_start = stamp - timedelta(hours=1)
+            newest_start = max(interval_start, newest_start or interval_start)
+            if start <= interval_start < end:
+                kwh = pulses_to_kwh(pulses, calibration)
+                if kwh < 0:
+                    continue
+                reading = HistoricalEnergyReading(stamp, kwh)
+                if stamp in readings and readings[stamp] != reading:
+                    raise NodeError(
+                        f"Conflicting energy history at {stamp.isoformat()}"
+                    )
+                readings[stamp] = reading
+        return newest_start is not None and newest_start < start
 
     async def _get_initial_energy_logs(self) -> None:
         """Collect initial energy logs for recent hours up to MAX_LOG_HOURS."""

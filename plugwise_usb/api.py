@@ -247,6 +247,30 @@ class MotionConfig:
     dirty: bool = False
 
 
+@dataclass(frozen=True)
+class HistoricalEnergyReading:
+    """Metered consumption for the hour ending at the UTC timestamp."""
+
+    interval_end: datetime
+    kwh: float
+
+
+@dataclass(frozen=True)
+class EnergyHistoryCursor:
+    """Position within a backwards scan of the device's log ring."""
+
+    address: int
+    addresses_remaining: int
+
+
+@dataclass(frozen=True)
+class EnergyHistoryPage:
+    """Readings from a bounded scan and its continuation, if any."""
+
+    readings: tuple[HistoricalEnergyReading, ...]
+    next_cursor: EnergyHistoryCursor | None
+
+
 @dataclass
 class EnergyStatistics:
     """Energy statistics collection."""
@@ -420,6 +444,16 @@ class PlugwiseNode(Protocol):
 
         Raises NodeError when energy feature is not present at device.
         """
+
+    async def read_energy_history(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        cursor: EnergyHistoryCursor | None = None,
+        max_addresses: int = 8,
+    ) -> EnergyHistoryPage:
+        """Read completed consumption hours with starts in the interval [start, end)."""
 
     @property
     def humidity(self) -> float:

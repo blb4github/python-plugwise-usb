@@ -14,6 +14,20 @@ from ..helpers import EnergyCalibration
 from .pulses import PulseCollection, PulseLogRecord
 
 
+def pulses_to_kwh(pulses: int, calibration: EnergyCalibration) -> float:
+    """Apply the Circle calibration to energy pulses."""
+    if pulses == 0:
+        return 0.0
+    pulse_rate = abs(pulses) / float(HOUR_IN_SECONDS) + calibration.off_noise
+    corrected_pulses = HOUR_IN_SECONDS * (
+        pulse_rate**2 * calibration.gain_b
+        + pulse_rate * calibration.gain_a
+        + calibration.off_tot
+    )
+    kwh = corrected_pulses / PULSES_PER_KW_SECOND / HOUR_IN_SECONDS
+    return -kwh if pulses < 0 else kwh
+
+
 class EnergyType(Enum):
     """Energy collection types."""
 
@@ -245,33 +259,7 @@ class EnergyCounter:
         if self._pulses is None or self._calibration is None:
             return None
 
-        if self._pulses == 0:
-            return 0.0
-
-        # Handle both positive and negative pulses values
-        negative = False
-        if self._pulses < 0:
-            negative = True
-
-        pulses_per_s = abs(self._pulses) / float(HOUR_IN_SECONDS)
-        corrected_pulses = HOUR_IN_SECONDS * (
-            (
-                (
-                    ((pulses_per_s + self._calibration.off_noise) ** 2)
-                    * self._calibration.gain_b
-                )
-                + (
-                    (pulses_per_s + self._calibration.off_noise)
-                    * self._calibration.gain_a
-                )
-            )
-            + self._calibration.off_tot
-        )
-        calc_value = corrected_pulses / PULSES_PER_KW_SECOND / HOUR_IN_SECONDS
-        if negative:
-            calc_value = -calc_value
-
-        return calc_value
+        return pulses_to_kwh(self._pulses, self._calibration)
 
     @property
     def last_reset(self) -> datetime | None:

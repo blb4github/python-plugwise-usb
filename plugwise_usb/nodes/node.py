@@ -12,6 +12,8 @@ from typing import Any
 from ..api import (
     AvailableState,
     BatteryConfig,
+    EnergyHistoryCursor,
+    EnergyHistoryPage,
     EnergyStatistics,
     MotionConfig,
     MotionSensitivity,
@@ -173,6 +175,17 @@ class PlugwiseBaseNode(FeaturePublisher, ABC):
         if NodeFeature.POWER not in self._features:
             raise FeatureError(f"Energy state is not supported for node {self.mac}")
         raise NotImplementedError()
+
+    async def read_energy_history(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        cursor: EnergyHistoryCursor | None = None,
+        max_addresses: int = 8,
+    ) -> EnergyHistoryPage:
+        """Reject historical reads on unsupported nodes."""
+        raise FeatureError("Historical energy readings are not supported")
 
     @property
     @raise_not_loaded
